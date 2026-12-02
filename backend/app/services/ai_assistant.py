@@ -26,12 +26,12 @@ class AIAssistantService:
         history: Optional[List[ChatMessage]] = None,
     ) -> Optional[str]:
         """
-        Calls Google Gemini API (gemini-2.5-flash) using the provided Open Finance context data.
+        Calls Google Gemini API (gemini-3.5-flash-lite) using the provided Open Finance context data.
         """
         if not self.api_key:
             return None
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={self.api_key}"
         
         system_instruction = (
             "Você é o Assistente Financeiro IA oficial do DIO Bank, conectado diretamente ao ecossistema Open Finance Brasil.\n"
@@ -68,6 +68,8 @@ class AIAssistantService:
                         text_parts = candidates[0].get("content", {}).get("parts", [])
                         if text_parts:
                             return text_parts[0].get("text")
+                else:
+                    print(f"[AIAssistant] Gemini API retornou status {resp.status_code}: {resp.text[:300]}")
         except Exception as e:
             # If Gemini call fails (network/quota), fall back cleanly to semantic MCP engine
             print(f"[AIAssistant] Falha ao consultar Gemini API: {e}. Usando fallback local.")
@@ -98,12 +100,51 @@ class AIAssistantService:
             data_payload = res
             return AIChatResponse(reply=reply, tools_used=tools_used, data=data_payload)
 
-        # 1. Check for specific merchant / brand search (e.g. "quanto gastei no ifood", "uber", "netflix", "pix", "spotify")
+        # 1. Gather Open Finance MCP context & run Gemini LLM synthesis when API key is configured
         merchant_keywords = [
             "uber", "ifood", "netflix", "pão de açúcar", "mercado livre",
             "smart fit", "ipiranga", "raia", "spotify", "salário", "aluguel"
         ]
         found_merchant = next((m for m in merchant_keywords if m in msg), None)
+
+        if self.api_key:
+            tools_used.extend([
+                "get_open_finance_overview",
+                "list_bank_accounts",
+                "analyze_spending_by_category",
+                "get_recent_transactions",
+            ])
+            overview = await mcp_get_open_finance_overview()
+            accounts = await mcp_list_bank_accounts()
+            spending = await mcp_analyze_spending_by_category()
+            txs = await mcp_get_recent_transactions(limit=30)
+
+            context_data: Dict[str, Any] = {
+                "financial_summary": overview["summary"],
+                "accounts": accounts,
+                "spending_by_category": spending,
+                "recent_transactions": txs,
+            }
+
+            if found_merchant:
+                tools_used.append("search_transactions_by_merchant")
+                context_data["merchant_search"] = await mcp_search_transactions_by_merchant(found_merchant)
+
+            data_payload["context"] = context_data
+            tools_used.append("gemini_3.5_flash_lite")
+            gemini_reply = await self._call_gemini(
+                user_message=user_message,
+                context=context_data,
+                history=history,
+            )
+            if gemini_reply:
+                return AIChatResponse(reply=gemini_reply, tools_used=tools_used, data=data_payload)
+
+            # Remove gemini tool tag if falling back locally
+            tools_used = []
+            data_payload = {}
+
+        # 2. Local Fallback: Specific merchant / brand search (e.g. "quanto gastei no ifood", "uber", "netflix")
 
         if found_merchant and not any(w in msg for w in ["categoria", "categorias"]):
             tools_used.append("search_transactions_by_merchant")
@@ -230,31 +271,10 @@ class AIAssistantService:
             )
             return AIChatResponse(reply=reply, tools_used=tools_used, data=data_payload)
 
-        # 5. Default / Open-Ended Query: Execute Overview & Pass to Gemini (if API Key present)
+        # 5. Default / Open-Ended Local Fallback
         tools_used.append("get_open_finance_overview")
         overview = await mcp_get_open_finance_overview()
-        accounts = await mcp_list_bank_accounts()
-        spending = await mcp_analyze_spending_by_category()
-        txs = await mcp_get_recent_transactions(limit=20)
-
-        context_data = {
-            "financial_summary": overview["summary"],
-            "accounts": accounts,
-            "spending_by_category": spending,
-            "recent_transactions": txs,
-        }
-        data_payload["context"] = context_data
-
-        # If Gemini API Key is available, use LLM synthesis
-        if self.api_key:
-            tools_used.append("gemini_2.5_flash")
-            gemini_reply = await self._call_gemini(
-                user_message=user_message,
-                context=context_data,
-                history=history,
-            )
-            if gemini_reply:
-                return AIChatResponse(reply=gemini_reply, tools_used=tools_used, data=data_payload)
+        data_payload["overview"] = overview
 
         # Fallback to local structured financial diagnostic
         summary = overview["summary"]
